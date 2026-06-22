@@ -1,21 +1,17 @@
-// cvmfs_debug_rescue.c
-//
-// Constructs an ELF core dump from a D-state process
-// by reading /proc/<pid>/ interfaces directly.
-// Does not require ptrace, signals, or process cooperation.
-//
-// Tested: Linux 6.13, x86_64, kernel 6.x /proc security model
-// Requires: root (kernel 6.x tightened /proc/pid/syscall access)
-//
-// Usage:
-//   cvmfs_debug_rescue [OPTIONS] <pid> <output.core>
-//   gdb /path/to/binary <output.core>
-//
-// Options:
-//   --minimal    dump only writable/anonymous regions (smallest)
-//   --standard   skip read-only file-backed regions (default)
-//   --full       dump everything readable
-
+/**
+ * This file is part of the CernVM File System.
+ *
+ * Constructs an ELF core dump from a D-state (TASK_UNINTERRUPTIBLE)
+ * process by reading /proc/<pid>/ interfaces directly.  Does not
+ * require ptrace, signals, or process cooperation.
+ *
+ * Requires root on kernel 6.x (tightened /proc/pid/syscall access).
+ *
+ * Usage:
+ *   cvmfs_debug_rescue <pid> <output.core>
+ *   gdb /path/to/binary <output.core>
+ *   (gdb) thread apply all bt
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,10 +27,7 @@
 #define NOTE_ALIGN(sz) (((sz) + 3) & ~3)
 #define PAGE_SIZE 4096UL
 
-// ============================================================
-// Hardcoded Architecture: x86_64
-// ============================================================
-
+// x86_64 register and ELF struct layout constants
 #define X86_64_NGREG          27
 #define X86_64_REG_RIP        16
 #define X86_64_REG_RSP        19
@@ -48,10 +41,6 @@
 #define X86_64_PRPSINFO_ARGS  56
 
 
-// ============================================================
-// Data structures
-// ============================================================
-
 typedef struct {
     unsigned long start;
     unsigned long end;
@@ -64,36 +53,27 @@ typedef struct {
 
 typedef struct {
     int tid;
-    // 27 slots for x86_64 user_regs_struct
-    // zero-initialized, unknown regs stay 0
     unsigned long regs[X86_64_NGREG];
 } thread_info_t;
 
-// ============================================================
-// Region filter
-// ============================================================
-
-// The main executable path — set during parse_maps from the
-// first file-backed region (which is the executable itself).
 static char g_exe_path[256] = "";
 
+/**
+ * Decides whether a memory region should be included in the core dump.
+ * Skips kernel-mapped regions that cause EIO on pread().
+ */
 static int should_dump_region(const mem_region_t *r) {
     if (!r->readable) return 0;
-
-    // vvar and vvar_vclock are kernel-mapped, never readable
-    // from userspace via /proc/pid/mem — always skip
     if (strstr(r->name, "[vvar]"))        return 0;
     if (strstr(r->name, "[vvar_vclock]")) return 0;
     if (strstr(r->name, "[vsyscall]"))    return 0;
-
-    // DUMP_FULL: Dump everything readable
     return 1;
 }
 
-// ============================================================
-// /proc parsers
-// ============================================================
-
+/**
+ * Parses /proc/<pid>/maps into an array of mem_region_t.
+ * The first file-backed path is saved as the executable path.
+ */
 int parse_maps(int pid, mem_region_t **regions_out) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
@@ -135,14 +115,12 @@ int parse_maps(int pid, mem_region_t **regions_out) {
         regions[count].writable   = (perms[1] == 'w');
         regions[count].executable = (perms[2] == 'x');
 
-        // Trim leading whitespace from name field
         char *p = name;
         while (*p == ' ') p++;
         strncpy(regions[count].name, p, 255);
         regions[count].name[255] = '\0';
 
-        // First file-backed region in maps is the main executable.
-        // Save its path so should_dump_region() can always keep it.
+        // First file-backed region is the main executable
         if (g_exe_path[0] == '\0' && p[0] == '/') {
             strncpy(g_exe_path, p, sizeof(g_exe_path) - 1);
             g_exe_path[sizeof(g_exe_path) - 1] = '\0';
@@ -156,6 +134,10 @@ int parse_maps(int pid, mem_region_t **regions_out) {
     return count;
 }
 
+/**
+ * Reads register state for a single thread from /proc/<pid>/task/<tid>/syscall.
+ * Returns 0 on success, -2 if thread is running (not in syscall), -1 on error.
+ */
 int read_thread_registers(int pid, int tid, unsigned long *regs) {
     char path[128];
     snprintf(path, sizeof(path),
@@ -171,13 +153,11 @@ int read_thread_registers(int pid, int tid, unsigned long *regs) {
     }
     fclose(f);
 
-    // Detect non-blocked threads: kernel writes "running"
-    // when the thread is executing in userspace, not in a syscall
+    // "running" means the thread is in userspace, not blocked in a syscall
     if (strncmp(line, "running", 7) == 0)
         return -2;  // distinct from -1 (permission/read error)
 
     // Format: syscall_nr a0 a1 a2 a3 a4 a5 RSP RIP
-    // All values in hex with 0x prefix
     unsigned long nr, a0, a1, a2, a3, a4, a5, rsp, rip;
 
     int n = sscanf(line,
@@ -185,8 +165,7 @@ int read_thread_registers(int pid, int tid, unsigned long *regs) {
         &nr, &a0, &a1, &a2, &a3, &a4, &a5, &rsp, &rip);
 
     if (n < 9) {
-        // Fallback: parse as space-separated hex tokens
-        // handles kernels that omit 0x prefix
+        // Fallback: parse as space-separated tokens (some kernels omit 0x prefix)
         unsigned long *vals[] = {
             &nr, &a0, &a1, &a2, &a3, &a4, &a5, &rsp, &rip
         };
@@ -201,10 +180,9 @@ int read_thread_registers(int pid, int tid, unsigned long *regs) {
         if (i < 9) return -1;
     }
 
-    // Zero all registers — unknown ones stay 0
     memset(regs, 0, X86_64_NGREG * sizeof(unsigned long));
 
-    // Map syscall args to x86_64 register slots
+    // Map syscall arguments to x86_64 user_regs_struct layout
     regs[15] = nr;   // ORIG_RAX
     regs[10] = nr;   // RAX
     regs[14] = a0;   // RDI
@@ -216,13 +194,18 @@ int read_thread_registers(int pid, int tid, unsigned long *regs) {
     regs[X86_64_REG_RSP] = rsp;
     regs[X86_64_REG_RIP] = rip;
 
-    // Set segment registers for user mode
+    // User-mode segment selectors
     regs[17] = 0x33; // CS
     regs[20] = 0x2b; // SS
 
     return 0;
 }
 
+/**
+ * Enumerates all threads of a process via /proc/<pid>/task/ and reads
+ * their register state.  The main thread (TID == PID) is placed first
+ * so GDB treats it as the current thread.
+ */
 int enumerate_threads(int pid, thread_info_t **threads_out) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/task", pid);
@@ -269,8 +252,7 @@ int enumerate_threads(int pid, thread_info_t **threads_out) {
         }
     }
 
-    // Ensure main thread (TID == PID) is first in the array.
-    // GDB treats the first NT_PRSTATUS as the "current" thread.
+    // GDB treats the first NT_PRSTATUS as the "current" thread
     for (int i = 1; i < count; i++) {
         if (threads[i].tid == pid) {
             thread_info_t tmp = threads[0];
@@ -285,6 +267,7 @@ int enumerate_threads(int pid, thread_info_t **threads_out) {
     return count;
 }
 
+/** Reads /proc/<pid>/auxv (auxiliary vector needed by GDB for symbol resolution). */
 int read_auxv(int pid, char **data_out, size_t *sz_out) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/auxv", pid);
@@ -313,27 +296,17 @@ int read_auxv(int pid, char **data_out, size_t *sz_out) {
     return 0;
 }
 
-// ============================================================
-// RBP heuristic recovery
-//
-// /proc/pid/syscall gives us RSP and RIP but NOT RBP.
-// On binaries compiled with frame pointers (gcc -fno-omit-
-// frame-pointer, default on Arch/Fedora), GDB's DWARF CFI
-// rules use RBP to compute the Canonical Frame Address (CFA).
-// Without RBP, backtraces stop at frame 1.
-//
-// Algorithm:
-//   1. Read the stack memory from RSP upward (already dumped)
-//   2. For each 8-byte value V that looks like a stack address:
-//      a. Check if *(V+8) falls in an executable mapping
-//         (i.e. it's a return address in .text)
-//      b. Check if *V is either 0 (chain end) or another
-//         stack address (chain continues)
-//   3. The candidate with the longest valid chain wins
-//
-// Tested: recovers full backtraces (statx → do_stat → main)
-// on Arch Linux x86_64 with coreutils 9.x.
-// ============================================================
+/**
+ * Heuristic RBP recovery.
+ *
+ * /proc/pid/syscall provides RSP and RIP but not RBP.  Without RBP,
+ * GDB backtraces stop at frame 1 on binaries compiled with frame pointers.
+ *
+ * We scan the stack for values that look like valid frame pointers by
+ * checking if *(candidate+8) falls in an executable mapping (return address)
+ * and *(candidate) chains to another stack address.  The candidate with the
+ * longest valid chain is selected as the recovered RBP.
+ */
 
 static int is_executable_addr(unsigned long addr,
                               const mem_region_t *regions,
@@ -353,8 +326,7 @@ static int is_stack_addr(unsigned long addr,
     return addr > stack_lo && addr < stack_hi;
 }
 
-// Walk a frame pointer chain starting from candidate RBP.
-// Returns the chain length (number of valid frames).
+/** Walks a frame-pointer chain from a candidate RBP, returns chain depth. */
 static int walk_fp_chain(unsigned long rbp_candidate,
                          int mem_fd,
                          unsigned long stack_lo,
@@ -366,7 +338,6 @@ static int walk_fp_chain(unsigned long rbp_candidate,
     int depth = 0;
 
     while (depth < max_depth) {
-        // Read [fp] = saved RBP, [fp+8] = return address
         unsigned long frame[2];
         ssize_t n = pread(mem_fd, frame, 16, (off_t)fp);
         if (n < 16) break;
@@ -374,19 +345,16 @@ static int walk_fp_chain(unsigned long rbp_candidate,
         unsigned long saved_rbp = frame[0];
         unsigned long ret_addr  = frame[1];
 
-        // Return address must be in an executable mapping
         if (!is_executable_addr(ret_addr, regions, num_regions))
             break;
 
         depth++;
 
-        // Chain end: saved RBP is 0 or outside stack
         if (saved_rbp == 0)
             break;
         if (!is_stack_addr(saved_rbp, stack_lo, stack_hi))
             break;
-        // Frame pointer must move UP the stack (higher address)
-        if (saved_rbp <= fp)
+        if (saved_rbp <= fp)  // must move upward
             break;
 
         fp = saved_rbp;
@@ -395,13 +363,12 @@ static int walk_fp_chain(unsigned long rbp_candidate,
     return depth;
 }
 
-// Scan the stack for the best RBP candidate.
-// Returns the recovered RBP value, or 0 if no chain found.
+/** Scans the stack for the best RBP candidate.  Returns 0 if none found. */
 static unsigned long recover_rbp(int mem_fd,
                                  unsigned long rsp,
                                  const mem_region_t *regions,
                                  int num_regions) {
-    // Find the stack region that contains RSP
+    // Find stack region containing RSP
     unsigned long stack_lo = 0, stack_hi = 0;
     for (int i = 0; i < num_regions; i++) {
         if (rsp >= regions[i].start && rsp < regions[i].end) {
@@ -412,7 +379,7 @@ static unsigned long recover_rbp(int mem_fd,
     }
     if (stack_hi == 0) return 0;
 
-    // Read up to 4KB of stack above RSP
+    // Read up to 4KB of stack above RSP for scanning
     size_t scan_size = stack_hi - rsp;
     if (scan_size > 4096) scan_size = 4096;
 
@@ -425,19 +392,14 @@ static unsigned long recover_rbp(int mem_fd,
     unsigned long best_rbp = 0;
     int           best_depth = 0;
 
-    // Scan every 8-byte aligned position on the stack
     for (size_t off = 0; off + 8 <= (size_t)nr; off += 8) {
         unsigned long val;
         memcpy(&val, stack_buf + off, 8);
 
-        // Only consider values that look like stack addresses
-        // above RSP (frame pointers point to higher frames)
         if (!is_stack_addr(val, rsp, stack_hi))
             continue;
 
-        // Walk the frame pointer chain from this candidate
-        int depth = walk_fp_chain(val, mem_fd,
-                                  stack_lo, stack_hi,
+        int depth = walk_fp_chain(val, mem_fd, stack_lo, stack_hi,
                                   regions, num_regions, 64);
 
         if (depth > best_depth) {
@@ -456,32 +418,24 @@ static unsigned long recover_rbp(int mem_fd,
     return best_rbp;
 }
 
-// ============================================================
-// ELF note writer
-//
-// ELF note format:
-//   Elf64_Nhdr  (12 bytes: namesz, descsz, type)
-//   name        (namesz bytes, padded to 4-byte boundary)
-//   desc        (descsz bytes, padded to 4-byte boundary)
-//
-// For core files: name is always "CORE\0" (5 bytes, pad to 8)
-// ============================================================
-
+/**
+ * Writes a single ELF note (Elf64_Nhdr + "CORE\0" name + descriptor).
+ * Returns the total number of bytes written including alignment padding.
+ */
 size_t write_note(FILE *out, uint32_t type,
                   const void *desc, size_t desc_sz) {
     Elf64_Nhdr nhdr;
-    nhdr.n_namesz = 5;       // "CORE\0" = 5 bytes
+    nhdr.n_namesz = 5;
     nhdr.n_descsz = desc_sz;
     nhdr.n_type   = type;
 
-    // "CORE\0" padded to 8 bytes (4-byte alignment of namesz=5)
     char name_padded[8] = {'C','O','R','E','\0','\0','\0','\0'};
 
     fwrite(&nhdr,       sizeof(nhdr), 1, out);
     fwrite(name_padded, 8,            1, out);
     fwrite(desc,        desc_sz,      1, out);
 
-    // Pad desc to 4-byte boundary
+    // Pad descriptor to 4-byte boundary
     size_t pad = NOTE_ALIGN(desc_sz) - desc_sz;
     if (pad > 0) {
         char zeros[4] = {0};
@@ -491,10 +445,11 @@ size_t write_note(FILE *out, uint32_t type,
     return sizeof(nhdr) + 8 + NOTE_ALIGN(desc_sz);
 }
 
-// ============================================================
-// Core dump builder
-// ============================================================
-
+/**
+ * Constructs a complete ELF core dump for the given PID.
+ * Gathers memory maps, thread registers, and auxiliary vector from /proc,
+ * performs heuristic RBP recovery, then writes a GDB-compatible core file.
+ */
 int build_core(int pid, const char *output_path) {
     printf("=== cvmfs-debug-rescue ===\n");
     printf("Target PID:   %d\n", pid);
@@ -503,14 +458,12 @@ int build_core(int pid, const char *output_path) {
     printf("Dump level:   full\n");
     printf("\n");
 
-    // ---- Parse memory map ----
     mem_region_t *regions = NULL;
     int num_regions = parse_maps(pid, &regions);
     if (num_regions < 0) return -1;
     printf("Memory regions: %d\n", num_regions);
 
-    // ---- Open /proc/pid/mem early ----
-    // Needed for RBP heuristic recovery (reads stack memory)
+    // Open /proc/pid/mem for RBP heuristic and memory dump
     char mem_path[64];
     snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
     int mem_fd = open(mem_path, O_RDONLY);
@@ -520,7 +473,6 @@ int build_core(int pid, const char *output_path) {
         return -1;
     }
 
-    // ---- Enumerate threads ----
     thread_info_t *threads = NULL;
     int num_threads = enumerate_threads(pid, &threads);
     if (num_threads <= 0) {
@@ -536,7 +488,7 @@ int build_core(int pid, const char *output_path) {
                threads[i].regs[X86_64_REG_RIP],
                threads[i].regs[X86_64_REG_RSP]);
 
-        // Attempt heuristic RBP recovery for each thread
+        // Attempt RBP recovery if RBP is missing
         unsigned long rsp = threads[i].regs[X86_64_REG_RSP];
         if (rsp != 0 && threads[i].regs[X86_64_REG_RBP] == 0) {
             unsigned long rbp = recover_rbp(mem_fd, rsp,
@@ -551,33 +503,30 @@ int build_core(int pid, const char *output_path) {
     }
     printf("\n");
 
-    // ---- Read auxiliary vector ----
     char  *auxv_data = NULL;
     size_t auxv_sz   = 0;
     if (read_auxv(pid, &auxv_data, &auxv_sz) < 0) {
         fprintf(stderr, "warning: could not read auxv\n");
     }
 
-
-    // ---- Count dumpable regions ----
+    // Count dumpable regions
     int loadable = 0;
     for (int i = 0; i < num_regions; i++) {
         if (should_dump_region(&regions[i])) loadable++;
     }
 
-    // ---- Calculate note section size ----
+    // Calculate note section sizes
 
     // NT_PRSTATUS: one per thread
     size_t per_prstatus  = sizeof(Elf64_Nhdr) + 8
                          + NOTE_ALIGN(X86_64_PRSTATUS_SIZE);
     size_t total_prstatus = per_prstatus * num_threads;
 
-    // NT_PRPSINFO: one total
+    // NT_PRPSINFO
     size_t prpsinfo_sz = sizeof(Elf64_Nhdr) + 8
                        + NOTE_ALIGN(X86_64_PRPSINFO_SIZE);
 
-    // NT_FILE: covers ALL file-backed regions regardless of
-    // dump level — GDB needs this to reload .text from disk
+    // NT_FILE: all file-backed regions (GDB needs this for .text reload)
     uint64_t file_count  = 0;
     size_t   strings_len = 0;
     for (int i = 0; i < num_regions; i++) {
@@ -586,11 +535,7 @@ int build_core(int pid, const char *output_path) {
             strings_len += strlen(regions[i].name) + 1;
         }
     }
-    // NT_FILE desc format:
-    //   uint64 count
-    //   uint64 page_size
-    //   count × [uint64 start, uint64 end, uint64 file_ofs]
-    //   null-terminated filenames concatenated
+    // NT_FILE descriptor: count + page_size + entries + filenames
     size_t file_desc_sz = 16
                         + (file_count * 24)
                         + strings_len;
@@ -607,7 +552,6 @@ int build_core(int pid, const char *output_path) {
     size_t all_notes_sz = total_prstatus + prpsinfo_sz
                         + file_note_sz   + auxv_note_sz;
 
-    // ---- Open output file ----
     FILE *core = fopen(output_path, "wb");
     if (!core) {
         perror("Cannot create output file");
@@ -616,7 +560,7 @@ int build_core(int pid, const char *output_path) {
         return -1;
     }
 
-    // ---- ELF header ----
+    // ELF header
     Elf64_Ehdr ehdr;
     memset(&ehdr, 0, sizeof(ehdr));
     memcpy(ehdr.e_ident, ELFMAG, SELFMAG);
@@ -633,19 +577,19 @@ int build_core(int pid, const char *output_path) {
     ehdr.e_phnum             = 1 + loadable; // PT_NOTE + PT_LOADs
     fwrite(&ehdr, sizeof(ehdr), 1, core);
 
-    // ---- Calculate offsets ----
+    // Calculate segment offsets
     size_t phdr_total  = ehdr.e_phnum * sizeof(Elf64_Phdr);
     size_t note_offset = sizeof(Elf64_Ehdr) + phdr_total;
     size_t data_offset = note_offset + all_notes_sz;
 
-    // ---- PT_NOTE program header ----
+    // PT_NOTE program header
     Elf64_Phdr note_phdr = {0};
     note_phdr.p_type   = PT_NOTE;
     note_phdr.p_offset = note_offset;
     note_phdr.p_filesz = all_notes_sz;
     fwrite(&note_phdr, sizeof(note_phdr), 1, core);
 
-    // ---- PT_LOAD program headers (one per dumpable region) ----
+    // PT_LOAD program headers (one per dumpable region)
     size_t cur_offset = data_offset;
     for (int i = 0; i < num_regions; i++) {
         if (!should_dump_region(&regions[i])) continue;
@@ -667,16 +611,14 @@ int build_core(int pid, const char *output_path) {
         cur_offset += seg_size;
     }
 
-    // ---- NT_PRSTATUS notes (one per thread) ----
+    // NT_PRSTATUS (one per thread)
     for (int i = 0; i < num_threads; i++) {
         unsigned char *prstatus = calloc(1, X86_64_PRSTATUS_SIZE);
         if (!prstatus) { fclose(core); return -1; }
 
-        // pr_pid at x86_64 offset
         *(pid_t *)(prstatus + X86_64_PRSTATUS_PID)
             = (pid_t)threads[i].tid;
 
-        // pr_reg: copy full gregset (unknown regs are 0)
         memcpy(prstatus + X86_64_PRSTATUS_REG,
                threads[i].regs,
                X86_64_NGREG * sizeof(unsigned long));
@@ -686,7 +628,7 @@ int build_core(int pid, const char *output_path) {
         free(prstatus);
     }
 
-    // ---- NT_PRPSINFO ----
+    // NT_PRPSINFO
     {
         unsigned char *prpsinfo = calloc(1, X86_64_PRPSINFO_SIZE);
         if (!prpsinfo) { fclose(core); return -1; }
@@ -707,7 +649,7 @@ int build_core(int pid, const char *output_path) {
         if (cmd_fd >= 0) {
             ssize_t n = read(cmd_fd, cmdline, sizeof(cmdline) - 1);
             close(cmd_fd);
-            // cmdline uses null bytes as arg separators → spaces
+            // cmdline uses null bytes as separators; convert to spaces
             if (n > 0) {
                 for (int j = 0; j < n - 1; j++) {
                     if (cmdline[j] == '\0') cmdline[j] = ' ';
@@ -715,7 +657,7 @@ int build_core(int pid, const char *output_path) {
             }
         }
 
-        // pr_fname: binary name only (up to 15 chars)
+        // pr_fname: basename only (up to 15 chars)
         char *bn = strrchr(cmdline, '/');
         bn = bn ? bn + 1 : cmdline;
         char *sp = strchr(bn, ' ');
@@ -723,7 +665,7 @@ int build_core(int pid, const char *output_path) {
         if (nlen > 15) nlen = 15;
         memcpy(prpsinfo + X86_64_PRPSINFO_FNAME, bn, nlen);
 
-        // pr_psargs: full command line (up to 79 chars)
+        // pr_psargs: full cmdline (up to 79 chars)
         strncpy((char *)(prpsinfo + X86_64_PRPSINFO_ARGS),
                 cmdline, 79);
 
@@ -732,10 +674,7 @@ int build_core(int pid, const char *output_path) {
         free(prpsinfo);
     }
 
-    // ---- NT_FILE ----
-    // Tells GDB the exact file→address mapping for every
-    // file-backed region. This is what allows GDB to reload
-    // .text and .rodata from disk even if we didn't dump them.
+    // NT_FILE: file-to-address mappings so GDB can load .text from disk
     {
         char *file_desc = calloc(1, file_desc_sz);
         if (!file_desc) { fclose(core); return -1; }
@@ -753,8 +692,7 @@ int build_core(int pid, const char *output_path) {
             if (regions[i].name[0] != '/') continue;
             entries[idx * 3 + 0] = regions[i].start;
             entries[idx * 3 + 1] = regions[i].end;
-            // file_ofs is in pages, not bytes
-            entries[idx * 3 + 2] = regions[i].offset / PAGE_SIZE;
+            entries[idx * 3 + 2] = regions[i].offset / PAGE_SIZE;  // in pages
             strcpy(sp2, regions[i].name);
             sp2 += strlen(regions[i].name) + 1;
             idx++;
@@ -765,15 +703,12 @@ int build_core(int pid, const char *output_path) {
         free(file_desc);
     }
 
-    // ---- NT_AUXV ----
+    // NT_AUXV
     if (auxv_data) {
         write_note(core, 6 /* NT_AUXV */, auxv_data, auxv_sz);
     }
 
-    // ---- Memory contents ----
-    // Uses pread() per PAGE_SIZE chunk so guard page failures
-    // are isolated — one failed chunk doesn't corrupt the rest
-    // of the region's file position.
+    // Dump memory contents page-by-page to isolate guard page failures
 
     printf("Dumping memory:\n");
     size_t total_read   = 0;
@@ -800,7 +735,7 @@ int build_core(int pid, const char *output_path) {
             ssize_t n = pread(mem_fd, buf, chunk, (off_t)addr);
 
             if (n <= 0) {
-                // Guard page or unmapped — zero this chunk only
+                // Guard page or unmapped — zero-fill this chunk
                 memset(buf, 0, chunk);
                 fwrite(buf, chunk, 1, core);
                 region_zero += chunk;
@@ -854,14 +789,8 @@ int build_core(int pid, const char *output_path) {
     return 0;
 }
 
-// ============================================================
-// main — argument parsing
-// ============================================================
-
 int main(int argc, char *argv[]) {
     int argi = 1;
-
-    // Parse flags
     while (argi < argc && argv[argi][0] == '-') {
         if (!strcmp(argv[argi], "--help") ||
                    !strcmp(argv[argi], "-h")) {
@@ -897,6 +826,7 @@ int main(int argc, char *argv[]) {
             "Try --help for details.\n", argv[0]);
         return 1;
     }
+
     int pid = atoi(argv[argi]);
     if (pid <= 0) {
         fprintf(stderr, "Invalid PID: %s\n", argv[argi]);
